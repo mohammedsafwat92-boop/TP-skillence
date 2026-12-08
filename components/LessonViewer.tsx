@@ -33,10 +33,24 @@ const LessonViewer: React.FC<LessonViewerProps> = ({ resource, uid, currentUser,
     (resource.url && resource.url.startsWith('interactive:'))
   );
 
-  const handleInteractiveSubmit = async (submissionId?: string) => {
+  const handleInteractiveSubmit = async (_submissionId?: string, evaluation?: { overallScore?: number }) => {
+    const normalizedId = String(resource.id || '').trim();
+    const isInteractiveLessonId = /^les_/i.test(normalizedId);
+
+    // Interactive lessons (les_...) persist via saveAnswers (Brain_FreeTextAnswers) rather than the Resources sheet.
+    if (isInteractiveLessonId && !googleSheetService.isCatalogResource(normalizedId, uid)) {
+      setBackendStatus('completed');
+      onMasteryAchieved();
+      return;
+    }
+
+    const finalScore =
+      typeof evaluation?.overallScore === 'number' && Number.isFinite(evaluation.overallScore)
+        ? evaluation.overallScore
+        : 100;
+
     try {
-      // Record 100% mastery / completion progress in backend
-      const response = await googleSheetService.submitProgress(uid, resource.id, true, 100, 0);
+      await googleSheetService.submitProgress(uid, normalizedId, true, finalScore, 0);
       setBackendStatus('completed');
       onMasteryAchieved();
     } catch (err) {
@@ -165,7 +179,7 @@ const LessonViewer: React.FC<LessonViewerProps> = ({ resource, uid, currentUser,
                 <InteractiveLessonViewer 
                   lessonData={(resource as any).interactiveLesson || (resource as any).lessonDataJSON} 
                   currentUser={currentUser || { id: uid, name: 'Agent', role: 'agent', languageLevel: 'B2', rosterId: '' }} 
-                  onSubmitted={(submissionId) => handleInteractiveSubmit(submissionId)}
+                  onSubmitted={(submissionId, evaluation) => handleInteractiveSubmit(submissionId, evaluation)}
                 />
               </div>
             ) : (

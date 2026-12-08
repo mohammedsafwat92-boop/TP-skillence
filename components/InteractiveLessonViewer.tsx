@@ -6,7 +6,7 @@ import { Play, Volume2, Send, CheckCircle2, AlertCircle, Loader2, FileText, Help
 interface InteractiveLessonViewerProps {
   lessonData: InteractiveLessonData;
   currentUser?: { id: string; name: string; role?: string };
-  onSubmitted?: (submissionId: string) => void;
+  onSubmitted?: (submissionId: string, evaluation?: LessonEvaluationResult) => void;
 }
 
 export const InteractiveLessonViewer: React.FC<InteractiveLessonViewerProps> = ({
@@ -131,7 +131,7 @@ export const InteractiveLessonViewer: React.FC<InteractiveLessonViewerProps> = (
           setEvaluation(result.evaluation);
         }
         setSubmitSuccess(true);
-        if (onSubmitted) onSubmitted(subId);
+        if (onSubmitted) onSubmitted(subId, result.evaluation || evalResult);
       } else {
         const failureMsg = result?.message || "Unknown backend error while saving answers.";
         setErrorMessage(`Submission failed: ${failureMsg}`);

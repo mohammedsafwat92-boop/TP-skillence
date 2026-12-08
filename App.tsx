@@ -53,6 +53,27 @@ const App: React.FC = () => {
     if (cachedUser) {
       try {
         const user = normalizeUser(JSON.parse(cachedUser));
+        const activeToken = googleSheetService.getSessionToken() || (user as any)?.sessionToken;
+        const isLegacySandboxSession =
+          !activeToken ||
+          !user?.id ||
+          !user?.email ||
+          user.name === 'Sandbox Administrator' ||
+          user.rosterId === 'r-sandbox';
+
+        if (isLegacySandboxSession) {
+          googleSheetService.setSessionToken(null);
+          localStorage.removeItem('tp_skillence_user_session');
+          setCurrentUser(null);
+          setIsAuthChecking(false);
+          setIsLoading(false);
+          return;
+        }
+
+        if (!googleSheetService.getSessionToken() && (user as any)?.sessionToken) {
+          googleSheetService.setSessionToken((user as any).sessionToken);
+        }
+
         setCurrentUser(user);
 
         // Immediate SWR cache hydration so dashboard loads with ZERO spinner delay
@@ -73,6 +94,9 @@ const App: React.FC = () => {
         }
       } catch (e) {
         console.warn("Session check notice:", e);
+        googleSheetService.setSessionToken(null);
+        localStorage.removeItem('tp_skillence_user_session');
+        setCurrentUser(null);
       }
     }
     setIsAuthChecking(false);
@@ -224,21 +248,7 @@ const App: React.FC = () => {
     );
 
     if (!currentUser) return (
-      <Login 
-        onLoginSuccess={handleLogin} 
-        onEnterSandbox={() => {
-          handleLogin({
-            id: 'u-admin-1',
-            name: 'Sandbox Administrator',
-            email: 'admin@tp-skillence.com',
-            role: 'admin',
-            languageLevel: 'C1',
-            rosterId: 'r-admin',
-            waveNumber: 'Wave 1',
-            assignedCoach: 'Self'
-          });
-        }} 
-      />
+      <Login onLoginSuccess={handleLogin} />
     );
 
     if (view.type === 'admin') {
@@ -315,7 +325,7 @@ const App: React.FC = () => {
                 <UserIcon className="w-4 h-4" />
               </div>
               <p className="text-xs font-bold uppercase tracking-wider">
-                Sandbox Mode: Viewing as <span className="underline underline-offset-4 decoration-2">{currentUser?.name}</span>
+                Preview Mode: Viewing as <span className="underline underline-offset-4 decoration-2">{currentUser?.name}</span>
               </p>
             </div>
             <button 

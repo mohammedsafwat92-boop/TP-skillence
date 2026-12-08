@@ -485,45 +485,6 @@ function resolveWaveWeeklyGoalMinutes(targetWave?: string): number {
   return DEFAULT_GOAL;
 }
 
-function authenticateLocalUser(email: string, _pass: string): UserProfile | null {
-  const users = getLocalUsers();
-  const cleanEmail = String(email || '').trim().toLowerCase();
-  
-  // Exact match
-  const exact = users.find(u => (u.email || '').toLowerCase() === cleanEmail);
-  if (exact) return exact;
-
-  // Role prefix match for seamless sandbox entrance
-  if (cleanEmail.includes('admin')) {
-    return users.find(u => u.role === 'admin') || users[0];
-  }
-  if (cleanEmail.includes('coach')) {
-    return users.find(u => u.role === 'coach') || users[1];
-  }
-  if (cleanEmail.includes('agent')) {
-    return users.find(u => u.role === 'agent') || users[2];
-  }
-
-  // Any non-empty email can register/log in as sandbox agent
-  if (cleanEmail) {
-    const newUser: UserProfile = {
-      id: 'u-user-' + Date.now(),
-      name: cleanEmail.split('@')[0].toUpperCase(),
-      email: cleanEmail,
-      role: 'agent',
-      languageLevel: 'B1',
-      rosterId: 'r-sandbox',
-      waveNumber: 'Wave 1',
-      assignedCoach: 'coach@tp-skillence.com'
-    };
-    users.push(newUser);
-    localStorage.setItem('local_users_roster', JSON.stringify(users));
-    return newUser;
-  }
-
-  return null;
-}
-
 function computeLocalAdminStats() {
   const users = getLocalUsers();
   const totalAgents = users.filter(u => u.role === 'agent').length;
@@ -871,7 +832,14 @@ export const googleSheetService = {
   getCachedMyLessons: (userId: string) => getCached<any[]>(`swr_my_lessons_${userId}`),
 
   login: async (email: string, pass: string): Promise<UserProfile> => {
-    const data = await callApi('login', { email, password: pass });
+    const cleanEmail = String(email || '').trim();
+    if (!cleanEmail || !pass) {
+      throw new Error('AUTH_FAILED: Email and password are required.');
+    }
+    const data = await callApi('login', { email: cleanEmail, password: pass });
+    if (!data || !data.id) {
+      throw new Error('AUTH_FAILED: Invalid authentication response.');
+    }
     if (data?.sessionToken) {
       setSessionToken(data.sessionToken);
     }
@@ -985,15 +953,60 @@ export const googleSheetService = {
     });
   },
 
+  isCatalogResource: (resourceId: string, uid?: string): boolean => {
+    const targetId = String(resourceId || '').trim();
+    if (!targetId) return false;
+    const cachedResources = getCached<Resource[]>('swr_all_resources');
+    if (Array.isArray(cachedResources) && cachedResources.some((r) => String(r?.id) === targetId)) {
+      return true;
+    }
+    if (uid) {
+      const cachedPlan = getCached<any>(`swr_user_plan_${uid}`);
+      if (Array.isArray(cachedPlan?.resources) && cachedPlan.resources.some((r: any) => String(r?.id) === targetId)) {
+        return true;
+      }
+    }
+    try {
+      const raw = localStorage.getItem('local_catalog_resources');
+      if (raw) {
+        const localRes = JSON.parse(raw);
+        if (Array.isArray(localRes) && localRes.some((r: any) => String(r?.id) === targetId)) {
+          return true;
+        }
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+    return false;
+  },
+
   submitProgress: (uid: string, resourceId: string, passed: boolean, score: number, timeTaken?: number) => {
-    const clientEventId = createClientId('evt');
-    updateLocalProgress(uid, resourceId, passed, score, timeTaken);
+    const normalizedId = String(resourceId || '').trim();
+    const isInteractiveLessonId = /^les_/i.test(normalizedId);
+
+    updateLocalProgress(uid, normalizedId, passed, score, timeTaken);
     invalidateCache(`swr_user_plan_${uid}`);
     invalidateCache('swr_admin_stats');
-    return callApi('submit_progress', { uid, resourceId, passed, score, timeTaken, clientEventId }).catch((err) => {
+
+    // Interactive lessons (les_...) live in Brain_InteractiveLessons and persist via saveAnswers,
+    // not as Resources sheet rows. Avoid calling submit_progress unless it is an actual Resources item.
+    if (isInteractiveLessonId && !googleSheetService.isCatalogResource(normalizedId, uid)) {
+      invalidateCache(`swr_my_lessons_${uid}`);
+      return Promise.resolve({
+        success: true,
+        status: passed ? 'completed' : 'in_progress',
+        skippedResourcesProgress: true
+      });
+    }
+
+    const clientEventId = createClientId('evt');
+    return callApi('submit_progress', { uid, resourceId: normalizedId, passed, score, timeTaken, clientEventId }).catch((err) => {
       const msg = String(err?.message || '');
       if (msg.includes('SESSION_EXPIRED') || msg.includes('FORBIDDEN')) {
         throw err;
+      }
+      if (isInteractiveLessonId && /unknown resource/i.test(msg)) {
+        return { success: true, status: passed ? 'completed' : 'in_progress' };
       }
       console.warn("[googleSheetService] submitProgress remote failed, stored locally:", err?.message);
       return { success: true, offline: true };
@@ -1636,14 +1649,80 @@ export const googleSheetService = {
       '}'
     ].join('\n');
 
-    const rawResponse = await googleSheetService.proxyGemini('gemini-3.1-flash-lite', {
+    const evalModels = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'] as const;
+    const startIdx = Math.floor(Date.now() / 1000) % evalModels.length;
+    const primaryModel = evalModels[startIdx];
+    const alternateModel = evalModels[(startIdx + 1) % evalModels.length];
+    const attemptSchedule: Array<{ model: string; delayBeforeMs: number }> = [
+      { model: primaryModel, delayBeforeMs: 0 },
+      { model: alternateModel, delayBeforeMs: 700 },
+      { model: primaryModel, delayBeforeMs: 1000 },
+      { model: alternateModel, delayBeforeMs: 1200 }
+    ];
+
+    const isTransientGeminiError = (err: any): boolean => {
+      const msg = String(err?.message || err || '');
+      return /\b(503|429|500|502|504)\b|UNAVAILABLE|RESOURCE_EXHAUSTED|INTERNAL|DEADLINE_EXCEEDED|overloaded|high demand|NETWORK_ERROR|Failed to fetch|AbortError|timeout/i.test(
+        msg
+      );
+    };
+
+    const geminiPayload = {
       contents: [{ role: 'user', parts: [{ text: gradingPrompt }] }],
       expectJson: true,
       generationConfig: {
         responseMimeType: 'application/json',
         temperature: 0.2
       }
-    });
+    };
+
+    let rawResponse: any;
+    let lastError: any;
+
+    for (let i = 0; i < attemptSchedule.length; i++) {
+      const { model, delayBeforeMs } = attemptSchedule[i];
+      if (delayBeforeMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayBeforeMs));
+      }
+
+      try {
+        const resp = await googleSheetService.proxyGemini(model, geminiPayload);
+        if (resp && typeof resp === 'object' && resp.error) {
+          const errCode = resp.error.code || '';
+          const errStatus = resp.error.status || '';
+          const errMsg = resp.error.message || JSON.stringify(resp.error);
+          throw new Error(`Gemini error ${errCode} ${errStatus}: ${errMsg}`.trim());
+        }
+        rawResponse = resp;
+        lastError = null;
+        break;
+      } catch (err: any) {
+        lastError = err;
+        const msg = String(err?.message || err || '');
+        if (
+          msg.includes('SESSION_EXPIRED') ||
+          msg.includes('FORBIDDEN') ||
+          msg.includes('AUTH_FAILED')
+        ) {
+          throw err;
+        }
+
+        const hasMoreAttempts = i < attemptSchedule.length - 1;
+        const shouldRetry = hasMoreAttempts && (i === 0 || isTransientGeminiError(err));
+        if (!shouldRetry) {
+          throw err;
+        }
+
+        const nextStep = attemptSchedule[i + 1];
+        console.warn(
+          `[googleSheetService] evaluateLessonAnswers failed on ${model} (${msg}). Failing over to ${nextStep.model} in ${nextStep.delayBeforeMs}ms...`
+        );
+      }
+    }
+
+    if (lastError && !rawResponse) {
+      throw lastError;
+    }
 
     const extractResponseText = (resp: any): string => {
       if (!resp) return '';

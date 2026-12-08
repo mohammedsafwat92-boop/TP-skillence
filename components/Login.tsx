@@ -6,10 +6,9 @@ import type { UserProfile } from '../types';
 
 interface LoginProps {
   onLoginSuccess: (user: UserProfile) => void;
-  onEnterSandbox: () => void;
 }
 
-const Login: React.FC<LoginProps> = ({ onLoginSuccess, onEnterSandbox }) => {
+const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -26,11 +25,17 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess, onEnterSandbox }) => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail || !password) {
+      setError('Please enter both your email and password.');
+      return;
+    }
+
     setIsLoading(true);
     setError(null);
 
     try {
-      const user = await googleSheetService.login(email, password);
+      const user = await googleSheetService.login(trimmedEmail, password);
       // Role routing is handled by the parent (App.tsx) based on user.role
       onLoginSuccess(user);
     } catch (err) {
@@ -58,7 +63,7 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess, onEnterSandbox }) => {
               systemStatus === 'offline' ? 'bg-amber-400 shadow-[0_0_8px_#fbbf24]' : 'bg-slate-400'
             }`}></div>
             <p className="text-white/70 font-semibold text-xs uppercase tracking-wider">
-              {systemStatus === 'online' ? 'Global Node Online' : systemStatus === 'offline' ? 'Sandbox Mode Ready' : 'Syncing...'}
+              {systemStatus === 'online' ? 'Global Node Online' : systemStatus === 'offline' ? 'Connection Unavailable' : 'Syncing...'}
             </p>
           </div>
         </div>
@@ -106,15 +111,6 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess, onEnterSandbox }) => {
               {isLoading ? "Validating Session..." : "Authorize Portal"}
             </button>
           </form>
-
-          <div className="mt-6 pt-6 border-t border-slate-100 text-center">
-            <button 
-              onClick={onEnterSandbox}
-              className="text-slate-500 hover:text-tp-purple font-semibold uppercase text-xs tracking-wider transition-colors"
-            >
-              Emergency Sandbox Access (Offline)
-            </button>
-          </div>
         </div>
 
         <div className="text-center mt-6">
