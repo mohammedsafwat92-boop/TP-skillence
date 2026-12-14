@@ -1575,15 +1575,76 @@ export const googleSheetService = {
         .replace(/\s+/g, ' ')
         .trim();
 
-    const answeredEntries = Object.entries(params.answers || {}).filter(
-      ([, val]) => String(val || '').trim().length > 0
-    );
+    const SMALL_FREE_TEXT_TAG_REGEX = /[\(\[]Entry:\s*Small\s*Free\s*Text[\)\]]/gi;
+
+    // 1. Extract every expected question ID in order across all lesson blocks
+    const expectedQuestionIds: string[] = [];
+    const seenIds = new Set<string>();
+    const addQuestionId = (qId: string) => {
+      const cleanId = String(qId || '').trim();
+      if (!cleanId) return;
+      const lower = cleanId.toLowerCase();
+      if (!seenIds.has(lower)) {
+        seenIds.add(lower);
+        expectedQuestionIds.push(cleanId);
+      }
+    };
+
+    (params.blocks || []).forEach((block, index) => {
+      if (!block) return;
+      const baseQuestionId = block.questionId || `q_${index}`;
+
+      if (block.type === 'freetext') {
+        addQuestionId(baseQuestionId);
+        return;
+      }
+
+      if (block.type === 'smallfreetext' || block.type === 'text') {
+        const matches = (block.content || '').match(SMALL_FREE_TEXT_TAG_REGEX);
+        if (matches && matches.length > 0) {
+          for (let tagIdx = 0; tagIdx < matches.length; tagIdx++) {
+            const qId = tagIdx === 0 ? baseQuestionId : `${baseQuestionId}_${tagIdx + 1}`;
+            addQuestionId(qId);
+          }
+        } else if (block.type === 'smallfreetext') {
+          addQuestionId(baseQuestionId);
+        }
+      }
+    });
+
+    // Build case-insensitive lookup of submitted answers
+    const answerByLowerKey = new Map<string, { key: string; value: string }>();
+    for (const [k, v] of Object.entries(params.answers || {})) {
+      const trimmedVal = String(v || '').trim();
+      answerByLowerKey.set(k.toLowerCase(), { key: k, value: trimmedVal });
+      if (trimmedVal.length > 0 && !seenIds.has(k.toLowerCase())) {
+        addQuestionId(k);
+      }
+    }
+
+    const totalQuestions = expectedQuestionIds.length;
+    const answeredEntries: Array<[string, string]> = [];
+    for (const qId of expectedQuestionIds) {
+      const found = answerByLowerKey.get(qId.toLowerCase());
+      if (found && found.value.length > 0) {
+        answeredEntries.push([qId, found.value]);
+      }
+    }
 
     if (answeredEntries.length === 0) {
+      const emptyPerQuestion: QuestionEvaluation[] = expectedQuestionIds.map((qId) => ({
+        questionId: qId,
+        verdict: 'incorrect',
+        score: 0,
+        feedback: 'No answer submitted.'
+      }));
       return {
         overallScore: 0,
-        summary: 'No answers were submitted for evaluation.',
-        perQuestion: [],
+        summary:
+          totalQuestions > 0
+            ? `No answers were submitted for evaluation (0 / ${totalQuestions} correct).`
+            : 'No answers were submitted for evaluation.',
+        perQuestion: emptyPerQuestion,
         evaluatedAt: new Date().toISOString()
       };
     }
@@ -1609,17 +1670,20 @@ export const googleSheetService = {
 
     const submittedAnswersObject: Record<string, string> = {};
     for (const [qId, val] of answeredEntries) {
-      submittedAnswersObject[qId] = String(val).trim();
+      submittedAnswersObject[qId] = val;
     }
+
+    const unansweredCount = Math.max(0, totalQuestions - answeredEntries.length);
 
     const defaultGuidelines =
       'Grade each learner response fairly against the official answer key. Accept valid paraphrases and multiple grammatically correct answers that convey the same meaning. Ignore minor punctuation, capitalization, or contraction differences unless critical to the language point. Use verdict "correct" (85-100), "partial" (40-84), or "incorrect" (0-39). Provide concise, encouraging feedback and a clear sampleAnswer for each evaluated question.';
 
     const gradingPrompt = [
       'You are an expert English language and corporate training evaluator.',
-      'Evaluate the learner responses below strictly against the provided Official Answer Key and Evaluation Guidelines.',
+      'Evaluate ONLY the non-empty learner responses provided below against the Official Answer Key and Evaluation Guidelines.',
       '',
       `LESSON TITLE: ${params.lessonTitle}`,
+      `LESSON QUESTION STATS: The learner answered ${answeredEntries.length} out of ${totalQuestions} total questions (${unansweredCount} left blank). Reflect unanswered questions honestly in your summary.`,
       '',
       'LESSON CONTENT & QUESTION PROMPTS:',
       lessonContext || '(No additional lesson context provided)',
@@ -1635,7 +1699,6 @@ export const googleSheetService = {
       '',
       'Return ONLY a valid JSON object matching this exact schema (no markdown fences, no extra prose):',
       '{',
-      '  "overallScore": <integer 0-100>,',
       '  "summary": "<2-3 sentence overall evaluation summary>",',
       '  "perQuestion": [',
       '    {',
@@ -1795,11 +1858,26 @@ export const googleSheetService = {
       });
     }
 
-    const perQuestion: QuestionEvaluation[] = answeredEntries.map(([qId]) => {
+    // Build complete perQuestion list covering ALL questions in the lesson (answered + unanswered)
+    const perQuestion: QuestionEvaluation[] = expectedQuestionIds.map((qId) => {
+      const submitted = answerByLowerKey.get(qId.toLowerCase());
+      const hasAnswer = Boolean(submitted && submitted.value.length > 0);
       const matched = byId.get(qId.toLowerCase());
+
+      if (!hasAnswer) {
+        return {
+          questionId: qId,
+          verdict: 'incorrect',
+          score: 0,
+          feedback: 'No answer submitted.',
+          ...(matched?.sampleAnswer ? { sampleAnswer: matched.sampleAnswer } : {})
+        };
+      }
+
       if (matched) {
         return { ...matched, questionId: qId };
       }
+
       return {
         questionId: qId,
         verdict: 'partial',
@@ -1808,16 +1886,16 @@ export const googleSheetService = {
       };
     });
 
-    const computedAvg =
-      perQuestion.length > 0
-        ? Math.round(perQuestion.reduce((acc, q) => acc + q.score, 0) / perQuestion.length)
-        : 0;
+    // Deterministic overallScore: strictly correct questions out of TOTAL lesson questions
+    const correctCount = perQuestion.filter((q) => q.verdict === 'correct').length;
+    const deterministicScore =
+      totalQuestions > 0 ? Math.round((correctCount / totalQuestions) * 100) : 0;
 
     return {
-      overallScore: clampScore(parsed?.overallScore, computedAvg),
+      overallScore: deterministicScore,
       summary: String(
         parsed?.summary ||
-          `Evaluated ${perQuestion.length} submitted response${perQuestion.length === 1 ? '' : 's'} with an overall score of ${computedAvg}%.`
+          `You answered ${correctCount} of ${totalQuestions} question${totalQuestions === 1 ? '' : 's'} correctly (${deterministicScore}%).`
       ),
       perQuestion,
       evaluatedAt: new Date().toISOString()

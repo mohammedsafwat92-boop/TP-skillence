@@ -1,7 +1,176 @@
 import React, { useState, useEffect } from 'react';
 import { googleSheetService } from '../services/googleSheetService';
-import type { InteractiveLessonData, LessonEvaluationResult } from '../types';
+import type { InteractiveLessonData, LessonBlock, LessonEvaluationResult } from '../types';
 import { Play, Volume2, Send, CheckCircle2, AlertCircle, Loader2, FileText, HelpCircle, User, ShieldAlert, Sparkles, Award, XCircle, MinusCircle } from 'lucide-react';
+
+export interface LessonQuestionMeta {
+  questionId: string;
+  label: string;
+  context?: string;
+}
+
+const SMALL_FREE_TEXT_TAG_GLOBAL = /[\(\[]Entry:\s*Small\s*Free\s*Text[\)\]]/gi;
+const SMALL_FREE_TEXT_TAG_CAPTURE = /([\(\[]Entry:\s*Small\s*Free\s*Text[\)\]])/gi;
+const SMALL_FREE_TEXT_TAG_EXACT = /^[\(\[]Entry:\s*Small\s*Free\s*Text[\)\]]$/i;
+
+function decodeHtmlEntities(text: string): string {
+  return String(text || '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&ndash;/gi, '–')
+    .replace(/&mdash;/gi, '—')
+    .replace(/&hellip;/gi, '…')
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) ? String.fromCharCode(code) : '';
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCharCode(code) : '';
+    });
+}
+
+function htmlToPlainLines(html: string): string[] {
+  const withBreaks = String(html || '')
+    .replace(/<\s*br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|h[1-6]|blockquote)>/gi, '\n')
+    .replace(/<\/(td|th)>/gi, ' ')
+    .replace(/<[^>]+>/g, '');
+
+  return decodeHtmlEntities(withBreaks)
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+}
+
+function htmlToPlainText(html: string): string {
+  return htmlToPlainLines(html).join(' ').replace(/\s+/g, ' ').trim();
+}
+
+function extractGapSentenceContext(line: string, targetToken: string): string {
+  const cleanLine = String(line || '').replace(/\s+/g, ' ').trim();
+  if (!cleanLine) return '';
+
+  let snippet = cleanLine;
+  if (cleanLine.length > 240) {
+    const sentences = cleanLine.split(/(?<=[.!?])\s+/);
+    const matchingSentence = sentences.find((s) => s.includes(targetToken));
+    if (matchingSentence) {
+      snippet = matchingSentence;
+    }
+    if (snippet.length > 280) {
+      const idx = snippet.indexOf(targetToken);
+      const start = Math.max(0, idx - 110);
+      const end = Math.min(snippet.length, idx + targetToken.length + 110);
+      snippet = `${start > 0 ? '…' : ''}${snippet.slice(start, end).trim()}${end < snippet.length ? '…' : ''}`;
+    }
+  }
+
+  return snippet
+    .replace(/__GAP_TOKEN_\d+__/g, '___')
+    .replace(/\s+___\s+/g, ' ___ ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function buildLessonQuestionLookup(blocks: LessonBlock[] = []): Record<string, LessonQuestionMeta> {
+  const lookup: Record<string, LessonQuestionMeta> = {};
+
+  const register = (meta: LessonQuestionMeta) => {
+    lookup[meta.questionId] = meta;
+    const lowerKey = meta.questionId.toLowerCase();
+    if (!lookup[lowerKey]) {
+      lookup[lowerKey] = meta;
+    }
+  };
+
+  blocks.forEach((block, index) => {
+    if (!block) return;
+    const baseQuestionId = block.questionId || `q_${index}`;
+
+    if (block.type === 'freetext') {
+      const labelText = String(block.label || '').trim();
+      const contentText = htmlToPlainText(block.content || '');
+      const label = labelText || contentText || 'Free Text Question';
+
+      let context: string | undefined;
+      if (labelText && contentText && contentText !== labelText) {
+        context = contentText;
+      } else if (!contentText && index > 0 && blocks[index - 1]?.type === 'text') {
+        const prevLines = htmlToPlainLines(blocks[index - 1].content || '');
+        if (prevLines.length > 0) {
+          const lastLine = prevLines[prevLines.length - 1];
+          context = lastLine.length > 300 ? `${lastLine.slice(0, 297).trim()}…` : lastLine;
+        }
+      }
+
+      register({
+        questionId: baseQuestionId,
+        label,
+        ...(context ? { context } : {})
+      });
+      return;
+    }
+
+    if (block.type === 'smallfreetext' || block.type === 'text') {
+      const rawContent = block.content || '';
+      const cleanedHtml = rawContent.replace(
+        /<(strong|b|em|i|span)[^>]*>(\s*[\(\[]Entry:\s*Small\s*Free\s*Text[\)\]]\s*)<\/\1>/gi,
+        '$2'
+      );
+
+      let tagCount = 0;
+      const tokenizedHtml = cleanedHtml.replace(SMALL_FREE_TEXT_TAG_GLOBAL, () => {
+        const token = ` __GAP_TOKEN_${tagCount}__ `;
+        tagCount++;
+        return token;
+      });
+
+      if (tagCount > 0) {
+        const lines = htmlToPlainLines(tokenizedHtml);
+        const joinedFallback = lines.join(' ');
+        const baseLabel = String(block.label || '').trim();
+
+        for (let tagIdx = 0; tagIdx < tagCount; tagIdx++) {
+          const qId = tagIdx === 0 ? baseQuestionId : `${baseQuestionId}_${tagIdx + 1}`;
+          const token = `__GAP_TOKEN_${tagIdx}__`;
+          const matchingLine = lines.find((line) => line.includes(token)) || joinedFallback;
+          const gapContext = extractGapSentenceContext(matchingLine, token);
+          const label = baseLabel
+            ? tagCount > 1
+              ? `${baseLabel} (Blank ${tagIdx + 1})`
+              : baseLabel
+            : tagCount > 1
+              ? `Fill-in-the-Blank #${tagIdx + 1}`
+              : 'Short Free Text Question';
+
+          register({
+            questionId: qId,
+            label,
+            ...(gapContext ? { context: gapContext } : {})
+          });
+        }
+      } else if (block.type === 'smallfreetext') {
+        const labelText = String(block.label || '').trim();
+        const contentText = htmlToPlainText(rawContent);
+        const label = labelText || contentText || 'Short Free Text Question';
+        const context = labelText && contentText && contentText !== labelText ? contentText : undefined;
+
+        register({
+          questionId: baseQuestionId,
+          label,
+          ...(context ? { context } : {})
+        });
+      }
+    }
+  });
+
+  return lookup;
+}
 
 interface InteractiveLessonViewerProps {
   lessonData: InteractiveLessonData;
@@ -71,6 +240,7 @@ export const InteractiveLessonViewer: React.FC<InteractiveLessonViewerProps> = (
   }, [lessonData, currentUser]);
 
   const handleTextChange = (questionId: string, text: string) => {
+    if (submitSuccess) return;
     setAnswers(prev => ({
       ...prev,
       [questionId]: text
@@ -78,6 +248,7 @@ export const InteractiveLessonViewer: React.FC<InteractiveLessonViewerProps> = (
   };
 
   const handleSubmit = async () => {
+    if (submitSuccess || isSubmitting) return;
     // Check if at least one answer is provided
     const hasAnyAnswer = (Object.values(answers) as string[]).some(a => String(a || '').trim().length > 0);
     if (!hasAnyAnswer) {
@@ -165,50 +336,129 @@ export const InteractiveLessonViewer: React.FC<InteractiveLessonViewerProps> = (
     return count;
   }, [lessonData.blocks]);
 
+  const questionLookup = React.useMemo(
+    () => buildLessonQuestionLookup(lessonData.blocks || []),
+    [lessonData.blocks]
+  );
+
   const answeredCount = Object.keys(answers).filter(k => String(answers[k] || '').trim().length > 0).length;
+
+  const getQuestionEvaluation = (qId: string) =>
+    evaluation?.perQuestion?.find(
+      (item) => item.questionId.toLowerCase() === qId.toLowerCase()
+    );
+
+  const renderVerdictBadge = (qEval: NonNullable<ReturnType<typeof getQuestionEvaluation>>) => {
+    if (qEval.verdict === 'correct') {
+      return (
+        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-emerald-50 text-emerald-700 border border-emerald-200">
+          <CheckCircle2 className="w-3.5 h-3.5" /> Correct • {qEval.score}%
+        </span>
+      );
+    }
+    if (qEval.verdict === 'partial') {
+      return (
+        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-amber-50 text-amber-700 border border-amber-200">
+          <MinusCircle className="w-3.5 h-3.5" /> Partial • {qEval.score}%
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-rose-50 text-rose-700 border border-rose-200">
+        <XCircle className="w-3.5 h-3.5" /> Incorrect • {qEval.score}%
+      </span>
+    );
+  };
 
   const renderTextWithInlineInputs = (
     content: string,
     baseQuestionId: string,
-    blockIndex: number
+    _blockIndex: number
   ) => {
-    const SMALL_TAG_REGEX = /([\(\[]Entry:\s*Small\s*Free\s*Text[\)\]])/gi;
     const cleanedContent = content.replace(
       /<(strong|b|em|i|span)[^>]*>(\s*[\(\[]Entry:\s*Small\s*Free\s*Text[\)\]]\s*)<\/\1>/gi,
       '$2'
     );
 
-    const parts = cleanedContent.split(SMALL_TAG_REGEX);
+    const parts = cleanedContent.split(SMALL_FREE_TEXT_TAG_CAPTURE);
     let globalTagIndexInBlock = 0;
 
     return (
       <div className="text-gray-800 leading-relaxed text-sm sm:text-base font-normal bg-gray-50/50 p-6 rounded-2xl border border-gray-100 prose prose-purple max-w-none [&>p]:mb-2 [&>p]:last:mb-0 [&>ul]:list-disc [&>ul]:ml-6 [&>ol]:list-decimal [&>ol]:ml-6 [&>h1]:text-xl [&>h1]:font-black [&>h2]:text-lg [&>h2]:font-bold font-sans">
         {parts.map((part, partIdx) => {
-          if (/^[\(\[]Entry:\s*Small\s*Free\s*Text[\)\]]$/i.test(part)) {
+          if (SMALL_FREE_TEXT_TAG_EXACT.test(part)) {
             const currentTagIdx = globalTagIndexInBlock;
             globalTagIndexInBlock++;
             const qId = currentTagIdx === 0 ? baseQuestionId : `${baseQuestionId}_${currentTagIdx + 1}`;
             const currentVal = answers[qId] || '';
+            const hasAnswer = currentVal.trim().length > 0;
+            const qEval = submitSuccess ? getQuestionEvaluation(qId) : undefined;
+
+            const reviewInputClasses = submitSuccess
+              ? qEval?.verdict === 'correct'
+                ? 'border-emerald-300 bg-emerald-50/70 text-emerald-950'
+                : qEval?.verdict === 'partial'
+                  ? 'border-amber-300 bg-amber-50/70 text-amber-950'
+                  : qEval?.verdict === 'incorrect'
+                    ? 'border-rose-300 bg-rose-50/70 text-rose-950'
+                    : hasAnswer
+                      ? 'border-emerald-200 bg-slate-50 text-slate-900'
+                      : 'border-dashed border-slate-300 bg-slate-100/80 text-slate-500 placeholder:italic placeholder:text-slate-400'
+              : 'border-slate-300 bg-white text-slate-900 focus:outline-none focus:border-tp-purple focus:ring-2 focus:ring-tp-purple/20';
 
             return (
-              <span key={partIdx} className="inline-flex items-center gap-1.5 mx-1.5 my-1 align-middle">
-                <span className="relative inline-block">
-                  <input
-                    type="text"
-                    maxLength={65}
-                    value={currentVal}
-                    onChange={(e) => handleTextChange(qId, e.target.value)}
-                    placeholder="Small free text (max 65 chars)..."
-                    className="px-3 py-1.5 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-semibold text-slate-900 focus:outline-none focus:border-tp-purple focus:ring-2 focus:ring-tp-purple/20 transition-all shadow-sm w-48 sm:w-64 pr-12"
-                  />
-                  <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] font-mono font-medium text-slate-400 select-none pointer-events-none bg-slate-50/80 px-1.5 py-0.5 rounded border border-slate-200">
-                    {currentVal.length}/65
+              <React.Fragment key={partIdx}>
+                <span className="inline-flex flex-wrap items-center gap-1.5 mx-1.5 my-1 align-middle not-prose">
+                  <span className="relative inline-block">
+                    <input
+                      type="text"
+                      maxLength={65}
+                      value={currentVal}
+                      readOnly={submitSuccess}
+                      disabled={submitSuccess}
+                      onChange={(e) => handleTextChange(qId, e.target.value)}
+                      placeholder={submitSuccess ? 'No answer submitted' : 'Small free text (max 65 chars)...'}
+                      className={`px-3 py-1.5 rounded-xl border text-xs sm:text-sm font-semibold transition-all shadow-sm w-48 sm:w-64 ${
+                        submitSuccess ? 'cursor-default' : 'pr-12'
+                      } ${reviewInputClasses}`}
+                    />
+                    {!submitSuccess && (
+                      <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] font-mono font-medium text-slate-400 select-none pointer-events-none bg-slate-50/80 px-1.5 py-0.5 rounded border border-slate-200">
+                        {currentVal.length}/65
+                      </span>
+                    )}
                   </span>
+
+                  {!submitSuccess && hasAnswer && (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
+                  )}
+
+                  {submitSuccess && qEval && renderVerdictBadge(qEval)}
+
+                  {submitSuccess && !qEval && !hasAnswer && (
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-500 border border-slate-200">
+                      No answer submitted
+                    </span>
+                  )}
                 </span>
-                {currentVal.trim() && (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
+
+                {submitSuccess && qEval && (qEval.feedback || qEval.sampleAnswer) && (
+                  <span className="block my-2 p-3 rounded-xl bg-white border border-slate-200 shadow-xs text-xs not-prose space-y-1.5">
+                    {qEval.feedback && (
+                      <span className="block text-slate-700 leading-relaxed">
+                        <strong className="text-slate-900">Feedback: </strong>
+                        {qEval.feedback}
+                      </span>
+                    )}
+                    {qEval.sampleAnswer && (
+                      <span className="block text-tp-purple bg-purple-50/60 border border-purple-100 rounded-lg px-2.5 py-1.5 leading-relaxed">
+                        <strong className="uppercase tracking-wider text-[10px] mr-1.5">Sample Answer:</strong>
+                        <span className="font-medium text-slate-800">{qEval.sampleAnswer}</span>
+                      </span>
+                    )}
+                  </span>
                 )}
-              </span>
+              </React.Fragment>
             );
           }
 
@@ -288,228 +538,259 @@ export const InteractiveLessonViewer: React.FC<InteractiveLessonViewerProps> = (
         </div>
       )}
 
-      {submitSuccess ? (
-        <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-6 sm:p-8 text-center space-y-5">
-          <div className="w-14 h-14 bg-emerald-100 text-emerald-600 rounded-xl flex items-center justify-center mx-auto shadow-sm">
-            <CheckCircle2 className="w-8 h-8" />
-          </div>
-          <h2 className="text-xl font-bold text-emerald-900">Answers Submitted Successfully!</h2>
-          <p className="text-xs font-medium text-emerald-700 max-w-md mx-auto">
-            Your responses have been securely stored in the <code className="bg-emerald-100 px-2 py-0.5 rounded text-emerald-900 font-mono">Brain_FreeTextAnswers</code> tab in Google Sheets.
-          </p>
-          {submissionId && (
-            <div className="text-xs font-mono text-emerald-700 bg-emerald-100/60 py-1.5 px-3 rounded-lg inline-block">
-              Submission ID: {submissionId}
+      {submitSuccess && (
+        <div className="bg-emerald-50/80 border border-emerald-200 rounded-2xl p-5 sm:p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 bg-emerald-100 text-emerald-600 rounded-xl flex items-center justify-center flex-shrink-0 shadow-xs">
+                <CheckCircle2 className="w-6 h-6" />
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base sm:text-lg font-bold text-emerald-900">
+                  Answers Submitted Successfully
+                </h2>
+                <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-800 bg-emerald-100 px-2.5 py-0.5 rounded-full">
+                  Review Mode
+                </span>
+              </div>
             </div>
-          )}
 
-          {evaluation && (
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 text-left shadow-sm space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-100">
-                <div className="flex items-center gap-3">
-                  <div className="w-11 h-11 rounded-xl bg-purple-50 border border-purple-100 text-tp-purple flex items-center justify-center flex-shrink-0">
-                    <Award className="w-6 h-6" />
-                  </div>
-                  <div>
-                    <p className="text-[11px] font-bold uppercase tracking-wider text-tp-purple">
-                      Automated Evaluation Results
-                    </p>
-                    <h3 className="text-base font-extrabold text-slate-900">
-                      Overall Performance Summary
-                    </h3>
-                  </div>
-                </div>
+            {evaluation && (() => {
+              const evalTotalQuestions =
+                totalFreeTextCount > 0
+                  ? Math.max(totalFreeTextCount, evaluation.perQuestion?.length || 0)
+                  : evaluation.perQuestion?.length || 0;
+              const evalCorrectCount = (evaluation.perQuestion || []).filter(
+                (q) => q.verdict === 'correct'
+              ).length;
+              const displayScore =
+                evalTotalQuestions > 0
+                  ? Math.round((evalCorrectCount / evalTotalQuestions) * 100)
+                  : evaluation.overallScore;
+
+              return (
                 <div
-                  className={`inline-flex items-baseline gap-1 px-4 py-2 rounded-xl border font-extrabold tabular-nums self-start sm:self-auto ${
-                    evaluation.overallScore >= 80
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      : evaluation.overallScore >= 50
-                        ? 'bg-amber-50 text-amber-700 border-amber-200'
-                        : 'bg-rose-50 text-rose-700 border-rose-200'
+                  className={`inline-flex flex-col items-end px-4 py-2 rounded-xl border font-extrabold tabular-nums self-start sm:self-center flex-shrink-0 ${
+                    displayScore >= 80
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                      : displayScore >= 50
+                        ? 'bg-amber-50 text-amber-700 border-amber-300'
+                        : 'bg-rose-50 text-rose-700 border-rose-300'
                   }`}
                 >
-                  <span className="text-2xl">{evaluation.overallScore}%</span>
-                  <span className="text-[11px] font-bold uppercase tracking-wider opacity-80">Score</span>
+                  <div className="inline-flex items-baseline gap-1.5">
+                    <span className="text-[11px] font-bold uppercase tracking-wider opacity-80">Score:</span>
+                    <span className="text-2xl">{displayScore}%</span>
+                  </div>
+                  {evalTotalQuestions > 0 && (
+                    <span className="text-[11px] font-bold opacity-85">
+                      ({evalCorrectCount} / {evalTotalQuestions} correct)
+                    </span>
+                  )}
                 </div>
+              );
+            })()}
+          </div>
+
+          {evaluation && (
+            <div className="bg-white border border-emerald-200/80 rounded-xl p-4 flex items-start gap-3 shadow-xs">
+              <div className="w-9 h-9 rounded-lg bg-purple-50 border border-purple-100 text-tp-purple flex items-center justify-center flex-shrink-0">
+                <Award className="w-5 h-5" />
               </div>
-              <p className="text-xs sm:text-sm text-slate-700 font-medium leading-relaxed">
-                {evaluation.summary}
-              </p>
+              <div className="space-y-1">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-tp-purple">
+                  Automated Evaluation Summary
+                </p>
+                <p className="text-xs sm:text-sm text-slate-700 font-medium leading-relaxed">
+                  {evaluation.summary}
+                </p>
+              </div>
             </div>
           )}
 
           {evaluationError && !evaluation && (
-            <div className="p-4 bg-amber-50 border border-amber-200 text-amber-800 rounded-xl flex items-start gap-2.5 text-left text-xs font-semibold">
+            <div className="p-3.5 bg-amber-50 border border-amber-200 text-amber-800 rounded-xl flex items-start gap-2.5 text-xs font-semibold">
               <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
               <div>
                 Your answers were saved, but automatic evaluation could not finish: {evaluationError}
               </div>
             </div>
           )}
-
-          <div className="pt-4 border-t border-emerald-200 text-left space-y-3">
-            <h3 className="text-xs font-bold uppercase text-emerald-900 tracking-wider">Your Submitted Responses:</h3>
-            {Object.entries(answers).map(([qId, ansText]) => {
-              const qEval = evaluation?.perQuestion?.find(
-                (item) => item.questionId.toLowerCase() === qId.toLowerCase()
-              );
-
-              const verdictBadge = qEval ? (
-                qEval.verdict === 'correct' ? (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-emerald-50 text-emerald-700 border border-emerald-200">
-                    <CheckCircle2 className="w-3.5 h-3.5" /> Correct • {qEval.score}%
-                  </span>
-                ) : qEval.verdict === 'partial' ? (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-amber-50 text-amber-700 border border-amber-200">
-                    <MinusCircle className="w-3.5 h-3.5" /> Partial • {qEval.score}%
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-rose-50 text-rose-700 border border-rose-200">
-                    <XCircle className="w-3.5 h-3.5" /> Incorrect • {qEval.score}%
-                  </span>
-                )
-              ) : null;
-
-              return (
-                <div key={qId} className="bg-white border border-emerald-200 p-4 rounded-xl text-xs space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-bold text-emerald-800 uppercase tracking-wider">{qId.toUpperCase()}:</span>
-                    {verdictBadge}
-                  </div>
-                  <p className="text-slate-700 whitespace-pre-wrap font-medium">{ansText}</p>
-                  {qEval && (
-                    <div className="pt-2.5 border-t border-slate-100 space-y-1.5">
-                      <p className="text-slate-700 leading-relaxed">
-                        <span className="font-bold text-slate-900">Feedback: </span>
-                        {qEval.feedback}
-                      </p>
-                      {qEval.sampleAnswer && (
-                        <p className="text-tp-purple bg-purple-50/60 border border-purple-100 rounded-lg px-3 py-2 leading-relaxed">
-                          <span className="font-bold uppercase tracking-wider text-[10px] block mb-0.5">Sample Answer</span>
-                          <span className="font-medium text-slate-800">{qEval.sampleAnswer}</span>
-                        </p>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
         </div>
-      ) : (
-        <div className="space-y-8">
-          {/* Blocks Renderer */}
-          {lessonData.blocks.map((block, index) => {
-            if (block.type === 'smallfreetext' || (block.type === 'text' && /[\(\[]Entry:\s*Small\s*Free\s*Text[\)\]]/i.test(block.content || ''))) {
-              return (
-                <div key={block.id || index}>
-                  {renderTextWithInlineInputs(block.content || '', block.questionId || `q_${index}`, index)}
+      )}
+
+      <div className="space-y-8">
+        {/* Blocks Renderer */}
+        {lessonData.blocks.map((block, index) => {
+          if (block.type === 'smallfreetext' || (block.type === 'text' && /[\(\[]Entry:\s*Small\s*Free\s*Text[\)\]]/i.test(block.content || ''))) {
+            return (
+              <div key={block.id || index}>
+                {renderTextWithInlineInputs(block.content || '', block.questionId || `q_${index}`, index)}
+              </div>
+            );
+          }
+
+          if (block.type === 'text') {
+            return (
+              <div
+                key={block.id || index}
+                className="text-gray-800 leading-relaxed text-sm sm:text-base font-normal bg-gray-50/50 p-6 rounded-2xl border border-gray-100 prose prose-purple max-w-none [&>p]:mb-3 [&>p]:last:mb-0 [&>ul]:list-disc [&>ul]:ml-6 [&>ol]:list-decimal [&>ol]:ml-6 [&>h1]:text-xl [&>h1]:font-black [&>h2]:text-lg [&>h2]:font-bold font-sans"
+                dangerouslySetInnerHTML={{ __html: block.content || '' }}
+              />
+            );
+          }
+
+          if (block.type === 'audio') {
+            return (
+              <div key={block.id || index} className="bg-gradient-to-r from-tp-purple/5 to-tp-red/5 p-6 rounded-2xl border-2 border-tp-purple/20 space-y-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 bg-tp-purple text-white rounded-xl flex items-center justify-center shadow-md">
+                    <Volume2 className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h4 className="text-xs font-black text-gray-900 uppercase tracking-wider">
+                      Audio Track
+                    </h4>
+                    <p className="text-[11px] font-bold text-gray-500">
+                      {block.audioFilename || `Audio Clip ${index + 1}`}
+                    </p>
+                  </div>
                 </div>
-              );
-            }
 
-            if (block.type === 'text') {
-              return (
-                <div
-                  key={block.id || index}
-                  className="text-gray-800 leading-relaxed text-sm sm:text-base font-normal bg-gray-50/50 p-6 rounded-2xl border border-gray-100 prose prose-purple max-w-none [&>p]:mb-3 [&>p]:last:mb-0 [&>ul]:list-disc [&>ul]:ml-6 [&>ol]:list-decimal [&>ol]:ml-6 [&>h1]:text-xl [&>h1]:font-black [&>h2]:text-lg [&>h2]:font-bold font-sans"
-                  dangerouslySetInnerHTML={{ __html: block.content || '' }}
-                />
-              );
-            }
+                {block.audioUrl ? (
+                  <audio
+                    controls
+                    src={block.audioUrl}
+                    className="w-full mt-2 rounded-xl focus:outline-none"
+                  >
+                    Your browser does not support the audio element.
+                  </audio>
+                ) : (
+                  <div className="p-3 bg-amber-50 text-amber-800 text-xs rounded-xl font-bold flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4" /> Audio URL missing or processing.
+                  </div>
+                )}
+              </div>
+            );
+          }
 
-            if (block.type === 'audio') {
-              return (
-                <div key={block.id || index} className="bg-gradient-to-r from-tp-purple/5 to-tp-red/5 p-6 rounded-2xl border-2 border-tp-purple/20 space-y-3">
-                  <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 bg-tp-purple text-white rounded-xl flex items-center justify-center shadow-md">
-                      <Volume2 className="w-5 h-5" />
-                    </div>
-                    <div>
-                      <h4 className="text-xs font-black text-gray-900 uppercase tracking-wider">
-                        Audio Track
-                      </h4>
-                      <p className="text-[11px] font-bold text-gray-500">
-                        {block.audioFilename || `Audio Clip ${index + 1}`}
-                      </p>
-                    </div>
+          if (block.type === 'freetext') {
+            const qId = block.questionId || `q_${index}`;
+            const currentVal = answers[qId] || '';
+            const hasAnswer = currentVal.trim().length > 0;
+            const qMeta = questionLookup[qId] || questionLookup[qId.toLowerCase()];
+            const qEval = submitSuccess ? getQuestionEvaluation(qId) : undefined;
+            const blockPromptText = htmlToPlainText(block.content || '');
+
+            const reviewBorderClass = submitSuccess
+              ? qEval?.verdict === 'correct'
+                ? 'border-emerald-200'
+                : qEval?.verdict === 'partial'
+                  ? 'border-amber-200'
+                  : qEval?.verdict === 'incorrect'
+                    ? 'border-rose-200'
+                    : 'border-slate-200'
+              : 'border-purple-200/80';
+
+            return (
+              <div key={block.id || index} className={`bg-white border ${reviewBorderClass} p-5 sm:p-6 rounded-2xl shadow-sm space-y-3`}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-tp-purple font-bold text-xs uppercase tracking-wider">
+                    <HelpCircle className="w-4 h-4 flex-shrink-0" />
+                    <span>{block.label || qMeta?.label || 'Free Text Entry Question'}</span>
                   </div>
 
-                  {block.audioUrl ? (
-                    <audio
-                      controls
-                      src={block.audioUrl}
-                      className="w-full mt-2 rounded-xl focus:outline-none"
-                    >
-                      Your browser does not support the audio element.
-                    </audio>
+                  {submitSuccess ? (
+                    qEval ? (
+                      renderVerdictBadge(qEval)
+                    ) : hasAnswer ? (
+                      <span className="text-xs font-semibold uppercase tracking-wider bg-emerald-100 text-emerald-800 px-2.5 py-0.5 rounded-full flex items-center gap-1">
+                        <CheckCircle2 className="w-3.5 h-3.5" /> Submitted
+                      </span>
+                    ) : (
+                      <span className="text-xs font-semibold uppercase tracking-wider bg-slate-100 text-slate-500 border border-slate-200 px-2.5 py-0.5 rounded-full">
+                        No answer submitted
+                      </span>
+                    )
                   ) : (
-                    <div className="p-3 bg-amber-50 text-amber-800 text-xs rounded-xl font-bold flex items-center gap-2">
-                      <AlertCircle className="w-4 h-4" /> Audio URL missing or processing.
-                    </div>
-                  )}
-                </div>
-              );
-            }
-
-            if (block.type === 'freetext') {
-              const qId = block.questionId || `q_${index}`;
-              const currentVal = answers[qId] || '';
-
-              return (
-                <div key={block.id || index} className="bg-white border border-purple-200/80 p-5 sm:p-6 rounded-2xl shadow-sm space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 text-tp-purple font-bold text-xs uppercase tracking-wider">
-                      <HelpCircle className="w-4 h-4" />
-                      <span>{block.label || `Free Text Entry Question`}</span>
-                    </div>
-                    {currentVal.trim() && (
+                    hasAnswer && (
                       <span className="text-xs font-semibold uppercase tracking-wider bg-emerald-100 text-emerald-800 px-2.5 py-0.5 rounded-full flex items-center gap-1">
                         <CheckCircle2 className="w-3.5 h-3.5" /> Answered
                       </span>
+                    )
+                  )}
+                </div>
+
+                {blockPromptText && blockPromptText !== (block.label || '').trim() && (
+                  <p className="text-xs sm:text-sm font-medium text-slate-700 leading-relaxed">
+                    {blockPromptText}
+                  </p>
+                )}
+
+                <textarea
+                  rows={4}
+                  value={currentVal}
+                  readOnly={submitSuccess}
+                  disabled={submitSuccess}
+                  onChange={(e) => handleTextChange(qId, e.target.value)}
+                  placeholder={submitSuccess ? 'No answer submitted' : 'Type your free-text answer here...'}
+                  className={`w-full p-3.5 rounded-xl border text-sm font-medium transition-all ${
+                    submitSuccess
+                      ? hasAnswer
+                        ? 'border-slate-200 bg-slate-50 text-slate-900 cursor-default'
+                        : 'border-dashed border-slate-300 bg-slate-100/70 text-slate-500 placeholder:italic placeholder:text-slate-400 cursor-default'
+                      : 'border-slate-200 text-slate-900 focus:outline-none focus:border-tp-purple focus:ring-2 focus:ring-tp-purple/20 bg-slate-50/50'
+                  }`}
+                />
+
+                {submitSuccess && qEval && (
+                  <div className="pt-3 border-t border-slate-100 text-xs space-y-2">
+                    <p className="text-slate-700 leading-relaxed">
+                      <span className="font-bold text-slate-900">Feedback: </span>
+                      {qEval.feedback}
+                    </p>
+                    {qEval.sampleAnswer && (
+                      <div className="text-tp-purple bg-purple-50/60 border border-purple-100 rounded-lg px-3 py-2 leading-relaxed">
+                        <span className="font-bold uppercase tracking-wider text-[10px] block mb-0.5">
+                          Sample Answer
+                        </span>
+                        <span className="font-medium text-slate-800">{qEval.sampleAnswer}</span>
+                      </div>
                     )}
                   </div>
-
-                  <textarea
-                    rows={4}
-                    value={currentVal}
-                    onChange={(e) => handleTextChange(qId, e.target.value)}
-                    placeholder="Type your free-text answer here..."
-                    className="w-full p-3.5 rounded-xl border border-slate-200 text-sm font-medium text-slate-900 focus:outline-none focus:border-tp-purple focus:ring-2 focus:ring-tp-purple/20 transition-all bg-slate-50/50"
-                  />
-                </div>
-              );
-            }
-
-            return null;
-          })}
-
-          {/* Submit Action */}
-          {totalFreeTextCount > 0 && (
-            <div className="pt-6 border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-4">
-              <div className="text-xs text-slate-500 font-medium flex items-center gap-2">
-                <User className="w-4 h-4 text-tp-purple" /> Submitting as: <strong className="text-slate-900">{currentUser.name}</strong>
-              </div>
-
-              <button
-                onClick={handleSubmit}
-                disabled={isSubmitting}
-                className="w-full sm:w-auto px-6 py-3 bg-tp-purple hover:bg-tp-purple-light text-white font-bold text-xs uppercase tracking-wider rounded-xl shadow-md transition-all flex items-center justify-center gap-2 disabled:opacity-50"
-              >
-                {isSubmitting ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" /> {isEvaluating ? 'Auto-Grading Your Answers...' : 'Submitting to Google Sheets...'}
-                  </>
-                ) : (
-                  <>
-                    <Send className="w-4 h-4" /> {isAutoGraded ? 'Submit & Grade Answers' : 'Submit Answers'}
-                  </>
                 )}
-              </button>
+              </div>
+            );
+          }
+
+          return null;
+        })}
+
+        {/* Submit Action */}
+        {totalFreeTextCount > 0 && !submitSuccess && (
+          <div className="pt-6 border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-4">
+            <div className="text-xs text-slate-500 font-medium flex items-center gap-2">
+              <User className="w-4 h-4 text-tp-purple" /> Submitting as: <strong className="text-slate-900">{currentUser.name}</strong>
             </div>
-          )}
-        </div>
-      )}
+
+            <button
+              onClick={handleSubmit}
+              disabled={isSubmitting}
+              className="w-full sm:w-auto px-6 py-3 bg-tp-purple hover:bg-tp-purple-light text-white font-bold text-xs uppercase tracking-wider rounded-xl shadow-md transition-all flex items-center justify-center gap-2 disabled:opacity-50"
+            >
+              {isSubmitting ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" /> {isEvaluating ? 'Auto-Grading Your Answers...' : 'Submitting to Google Sheets...'}
+                </>
+              ) : (
+                <>
+                  <Send className="w-4 h-4" /> {isAutoGraded ? 'Submit & Grade Answers' : 'Submit Answers'}
+                </>
+              )}
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 };
